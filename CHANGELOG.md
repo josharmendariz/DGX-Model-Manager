@@ -11,6 +11,26 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 Summarised from `git log v0.2.0..main` (2026-05-14 → 2026-10-13). Planning-only
 (`.planning/`) and test-only commits are omitted.
 
+### Fixed
+
+- **Dashboard links to Kubernetes UIs pointed at the wrong machine** — NodePort
+  cards (Open WebUI, Grafana, Headlamp, Kalshi) were linked and probed on this
+  box's own address. On an agent node like GB10 those ports time out, so the
+  links were dead. Discovery now reads the control-plane node's InternalIP from
+  the cluster in the same `kubectl` call and uses it for every NodePort card,
+  including configured ones that are currently down. `sites_discovery.kubernetes_host`
+  overrides it.
+- **Homelab tab showed stale addresses** — the tab was a typed-in table, and three
+  of its four LAN addresses had drifted after DHCP renewals. It is now built
+  live from `tailscale status`: names, Tailscale IPs and online state from the
+  tailnet, this box's LAN address from its default route, and each peer's from
+  Tailscale's current direct path. A LAN address not seen right now is shown
+  with the date it was last seen (persisted in `homelab_seen.json`), never as
+  current. `homelab.roles` labels machines; `homelab.nodes` still works.
+- **Named site hosts resolve through the tailnet** — a sites entry's `"host"`
+  is looked up in the `hosts` map, then on the live tailnet, so tailnet machines
+  need no hard-coded IP.
+
 ### Security
 
 - **Authenticated service default** — the shipped user unit no longer enables

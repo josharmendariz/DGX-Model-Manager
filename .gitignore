@@ -7,6 +7,7 @@ hf_meta_cache.json
 alert_state.json
 agent_runs.json
 pinned_model.json
+homelab_seen.json
 
 # Research-refresh working + review artifacts (recommendations.json IS tracked)
 recommendations.proposed.json
