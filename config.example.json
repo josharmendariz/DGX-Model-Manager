@@ -77,6 +77,14 @@
     "configmap_key": "config.yaml",
     "deployment": "litellm"
   },
+  "litellm": {
+    "_comment": "Optional \u2014 which LiteLLM backend this instance may write and restart: \"k8s\" (uses litellm_k8s), \"systemd\" (restart the local unit) or \"off\" (never write the config or restart anything; for a second inference node whose routes another DMM owns). Omit to keep the old behaviour: k8s when litellm_k8s.enabled, else systemd. An unknown value is treated as off.",
+    "mode": "k8s"
+  },
+  "node": {
+    "_comment": "Optional \u2014 per-node launch identity for a second Spark. served_alias replaces the generic vllm-active alias that node-aware profiles serve (LiteLLM routes by alias, so two nodes must differ). publish_binding is where vLLM publishes :8000; only <tailscale-ip>:8000 is accepted. Omit both on a single-node install. When either is set, DMM refuses vLLM profiles that do not honour them.",
+    "served_alias": "vllm-active"
+  },
   "alerts": {
     "_comment": "All keys optional \u2014 omit this section entirely to keep defaults. webhook_url falls back to the DISCORD_WEBHOOK_URL env var; interval_s falls back to ALERT_CHECK_INTERVAL.",
     "enabled": true,

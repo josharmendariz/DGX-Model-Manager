@@ -31,6 +31,15 @@
 # trusting a text-similarity score.
 set -euo pipefail
 
+# Node identity (DGX Model Manager config.json "node"); unset keeps single-node defaults.
+case "${VLLM_PUBLISH_BINDING:-8000}" in
+  8000|127.0.0.1:18000) ;;
+  *) [[ "${VLLM_PUBLISH_BINDING}" =~ ^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}:8000$ ]] \
+       || { echo "Invalid VLLM_PUBLISH_BINDING" >&2; exit 2; } ;;
+esac
+[[ "${DMM_SERVED_ALIAS:-vllm-active}" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$ ]] \
+  || { echo "Invalid DMM_SERVED_ALIAS" >&2; exit 2; }
+
 SNAP_HOST=$(ls -d "$HOME/.cache/huggingface/hub/models--unsloth--Qwen3.8-27B-NVFP4/snapshots/"*/ 2>/dev/null | head -1)
 if [ -z "${SNAP_HOST}" ]; then
   echo "ERROR: Qwen3.8-27B-NVFP4 snapshot not found in HF cache" >&2
@@ -83,7 +92,7 @@ fi
 # nightly image checker exists to catch.
 ARGS=(
   --model "${MODEL}"
-  --served-model-name "unsloth/Qwen3.8-27B-NVFP4" "unsloth--Qwen3.8-27B-NVFP4" vllm-active
+  --served-model-name "unsloth/Qwen3.8-27B-NVFP4" "unsloth--Qwen3.8-27B-NVFP4" "${DMM_SERVED_ALIAS:-vllm-active}"
   --host 0.0.0.0 --port 8000
   --trust-remote-code --dtype auto
   --enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoning-parser qwen3
@@ -100,7 +109,7 @@ ARGS=(
 # Do NOT add --max-num-batched-tokens here. vLLM warns that its 2048 clamp is
 # suboptimal and suggests raising it; on this box that advice is wrong in both
 # quantisations. See the notes in the FP8 profile for the numbers.
-exec docker run -d --name vllm_node --gpus all -p 8000:8000 \
+exec docker run -d --name vllm_node --gpus all -p "${VLLM_PUBLISH_BINDING:-8000}:8000" \
   -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
   -e HF_HUB_OFFLINE=1 -e CUDA_DEVICE_MAX_CONNECTIONS=8 \
   --label "dgx.profile=hf_unsloth_qwen3.8-27b-nvfp4-mtp" \

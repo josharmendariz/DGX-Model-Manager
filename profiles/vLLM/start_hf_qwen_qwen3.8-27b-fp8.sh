@@ -19,11 +19,14 @@
 # Details and smoke-test limits: docs/profile-measurements-2026-10-18.md.
 set -euo pipefail
 
-# The overnight runner isolates inference without changing normal serving defaults.
+# Node identity (DGX Model Manager config.json "node"); unset keeps single-node defaults.
 case "${VLLM_PUBLISH_BINDING:-8000}" in
   8000|127.0.0.1:18000) ;;
-  *) echo "Invalid VLLM_PUBLISH_BINDING" >&2; exit 2 ;;
+  *) [[ "${VLLM_PUBLISH_BINDING}" =~ ^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}:8000$ ]] \
+       || { echo "Invalid VLLM_PUBLISH_BINDING" >&2; exit 2; } ;;
 esac
+[[ "${DMM_SERVED_ALIAS:-vllm-active}" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$ ]] \
+  || { echo "Invalid DMM_SERVED_ALIAS" >&2; exit 2; }
 
 # Override guard — these expand into docker argv.
 for _dmm_var in VLLM_MAX_MODEL_LEN VLLM_MAX_NUM_SEQS; do
@@ -52,7 +55,7 @@ docker run -d --name vllm_node --gpus all -p "${VLLM_PUBLISH_BINDING:-8000}:8000
   eugr/spark-vllm:latest \
   vllm serve \
   --model /root/.cache/huggingface/hub/models--Qwen--Qwen3.8-27B-FP8/snapshots/017b9c7af6b5689d5dd426a76e0bc077eb5ca20a \
-  --served-model-name Qwen/Qwen3.8-27B-FP8 Qwen--Qwen3.8-27B-FP8 vllm-active \
+  --served-model-name Qwen/Qwen3.8-27B-FP8 Qwen--Qwen3.8-27B-FP8 "${DMM_SERVED_ALIAS:-vllm-active}" \
   --host 0.0.0.0 --port 8000 \
   --trust-remote-code --dtype auto \
   --enable-auto-tool-choice \
