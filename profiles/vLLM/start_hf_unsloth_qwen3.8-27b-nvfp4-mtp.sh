@@ -103,8 +103,24 @@ ARGS=(
   --enable-prefix-caching
   --enable-chunked-prefill
 )
-[ "${SPEC_DEPTH}" != "0" ] && ARGS+=( --speculative-config \
-  "{\"method\":\"qwen3_5_mtp\",\"num_speculative_tokens\":${SPEC_DEPTH}}" )
+# MTP with FlashInfer attention crashes under concurrent load on this image (vLLM
+# 0.23.1rc1.dev841, built 2026-07-06): CUDA "illegal memory access" in
+# flashinfer.py build(), with 4+ requests mid-decode. Measured on spark2 2026-12-01:
+# it died within seconds (4 concurrent requests) and again on a 4x1200-token round
+# even with --no-async-scheduling. Cause: FlashInfer's plan() pinned-host-buffer
+# race (the signature in vllm#40756). vllm#64165 fixes that race, and backporting just
+# that fix also stopped the crash here, so Triton is a workaround, not the design.
+# Triton attention for BOTH the target and the drafter passed the stress ladder and two
+# 10-minute randomized soaks with no crash. The drafter does NOT inherit
+# --attention-backend in this build, so it has to be set inside the speculative
+# config as well. Triton costs about 30% decode speed at 50k+ tokens of context.
+# Remove both settings once the image includes #64165 (a vLLM nightly from 2026-11-12
+# on) and has passed the same stress and soak runs. Without MTP (SPEC_DEPTH=0) the
+# default backend is unaffected and is not changed here.
+if [ "${SPEC_DEPTH}" != "0" ]; then
+  ARGS+=( --attention-backend TRITON_ATTN --speculative-config \
+    "{\"method\":\"qwen3_5_mtp\",\"num_speculative_tokens\":${SPEC_DEPTH},\"attention_backend\":\"TRITON_ATTN\"}" )
+fi
 
 # Do NOT add --max-num-batched-tokens here. vLLM warns that its 2048 clamp is
 # suboptimal and suggests raising it; on this box that advice is wrong in both
