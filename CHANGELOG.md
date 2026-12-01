@@ -34,6 +34,12 @@ Summarised from `git log v0.2.0..main` (2026-05-14 → 2026-10-13). Planning-onl
   vllm#40756). The profile now uses Triton attention for the target and, via the
   speculative config, the drafter. A workaround to remove once the image contains
   vllm#64165. The no-MTP mode (`SPEC_DEPTH=0`) is unchanged.
+- **Reclaim-cache failed on nodes with a narrow sudoers rule** — it probed with `sudo -n true`
+  and then ran `sudo -n sh -c 'echo 3 > ...'`, so a node that allows only
+  `tee /proc/sys/vm/drop_caches` (the command the profile scripts run) answered "passwordless
+  sudo unavailable", and a relaunch was refused because the previous model's page cache was
+  still billed against the launch budget. It now runs `echo 3 | sudo -n tee
+  /proc/sys/vm/drop_caches` with no probe. No sudo right is a clear 501 with the manual command.
 - **Dashboard links to Kubernetes UIs pointed at the wrong machine** — NodePort
   cards (Open WebUI, Grafana, Headlamp, Kalshi) were linked and probed on this
   box's own address. On an agent node like GB10 those ports time out, so the
