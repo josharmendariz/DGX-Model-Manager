@@ -4348,7 +4348,7 @@ async def _spawn_launch(key: str, engine_name: str, req_profile: str, profile: d
 
 _MEM_RECLAIM_WARN_GIB = 8      # page cache above this measurably shrinks the budget
 _MEM_RECLAIM_FAIL_GIB = 20     # at this point a full-context launch will very likely fail
-_DROP_CACHES_CMD = "sync && sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches'"
+_DROP_CACHES_CMD = "sync && echo 3 | sudo tee /proc/sys/vm/drop_caches"
 
 
 def _cuda_visible_memory() -> dict:
@@ -5210,6 +5210,29 @@ def _recipe_util(recipe: str) -> Optional[float]:
     return record.get("gpu_memory_utilization") if record is not None else None
 
 
+async def _drop_page_cache() -> tuple[bool, str]:
+    """`echo 3 | sudo -n tee /proc/sys/vm/drop_caches`: (ok, stderr text).
+
+    Deliberately the same command the vLLM profile scripts run, not `sh -c '...'` and not a
+    `sudo -n true` probe first: a node can allow exactly that one command through
+    sudoers (spark2 does), and a broader probe or shell form would fail there even though the
+    drop itself is permitted. Without the right to run it, sudo -n fails with a
+    password message instead of prompting, which the caller turns into a clear 501.
+    """
+    proc = await asyncio.create_subprocess_exec(
+        "sudo", "-n", "tee", "/proc/sys/vm/drop_caches",
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        _, err = await asyncio.wait_for(proc.communicate(b"3\n"), timeout=60)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        return False, "timed out"
+    return proc.returncode == 0, (err.decode() if err else "").strip()
+
+
 @app.post("/api/vllm/reclaim-cache", dependencies=[Depends(verify_auth)])
 async def vllm_reclaim_cache():
     """Drop the page cache so it stops being charged against the launch budget.
@@ -5220,14 +5243,14 @@ async def vllm_reclaim_cache():
     user — but it is behind verify_auth because it is a system-wide side effect.
     """
     before = _cuda_visible_memory()
-    probe = await _run("sudo", "-n", "true", timeout=10)
-    if probe.returncode != 0:
-        raise HTTPException(501, "Passwordless sudo is unavailable, so the page cache "
-                                 f"cannot be dropped from here. Run manually: {_DROP_CACHES_CMD}")
     os.sync()
-    res = await _run("sudo", "-n", "sh", "-c", "echo 3 > /proc/sys/vm/drop_caches", timeout=60)
-    if res.returncode != 0:
-        raise HTTPException(500, f"drop_caches failed: {(res.stderr or '').strip()[:300]}")
+    ok, err = await _drop_page_cache()
+    if not ok:
+        if "password" in err.lower() or "not allowed" in err.lower() or "not in the sudoers" in err.lower():
+            raise HTTPException(501, "Passwordless sudo for `tee /proc/sys/vm/drop_caches` is "
+                                     f"unavailable, so the page cache cannot be dropped from here. "
+                                     f"Run manually: {_DROP_CACHES_CMD}")
+        raise HTTPException(500, f"drop_caches failed: {err[:300]}")
     after = _cuda_visible_memory()
     freed = round(after.get("free_gib", 0) - before.get("free_gib", 0), 1)
     return {"ok": True, "freed_gib": freed, "before": before, "after": after,
