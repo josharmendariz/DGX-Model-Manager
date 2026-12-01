@@ -1445,7 +1445,7 @@ details[open]>.debug-section-hdr::before{transform:rotate(90deg)}
     <div class="tab" id="tab-homelab">
       <div class="page-hdr">
         <div class="page-title">Homelab</div>
-        <div class="page-sub">Every node with its LAN and Tailscale address. Edit the list via <code>homelab.nodes</code> in <code>config.json</code>.</div>
+        <div class="page-sub">Every machine on the tailnet, read live from <code>tailscale status</code>. Roles come from <code>homelab.roles</code> in <code>config.json</code>.</div>
       </div>
       <div id="homelab-root">
         <div class="empty"><div class="spin-icon" style="margin:0 auto 8px"></div></div>
@@ -1733,22 +1733,51 @@ function setPill(id, ok, label) {
 
 let _lastSites = null;
 
+function _homelabAgo(iso) {
+  const t = Date.parse(iso);
+  if (isNaN(t)) return '';
+  const m = Math.max(0, (Date.now() - t) / 60000);
+  if (m < 90) return Math.round(m) + 'm ago';
+  if (m < 48 * 60) return Math.round(m / 60) + 'h ago';
+  return Math.round(m / 1440) + 'd ago';
+}
+
 async function loadHomelab() {
   const root = document.getElementById('homelab-root');
   try {
     const d = await apiFetch('/api/homelab');
     if (!d.nodes.length) {
       root.innerHTML = '<div class="empty"><div class="empty-icon">&#127968;</div>' +
-        '<div class="empty-text">No nodes configured</div></div>';
+        '<div class="empty-text">No machines found' + (d.error ? ' &middot; ' + esc(d.error) : '') + '</div></div>';
       return;
     }
-    const ip = v => v ? '<span class="inv-model-name">' + esc(v) + '</span>'
-                      : '<span class="inv-owner">&mdash;</span>';
+    const dash = '<span class="inv-owner">&mdash;</span>';
+    const ip = v => v ? '<span class="inv-model-name">' + esc(v) + '</span>' : dash;
+    const lan = n => {
+      if (!n.local_ip) return dash;
+      if (n.local_ip_live || n.source === 'config') return ip(n.local_ip);
+      // Not seen on the LAN right now: show the last address, dated, never as current.
+      const when = n.local_ip_at ? 'last seen ' + _homelabAgo(n.local_ip_at) : 'last known';
+      return '<span class="inv-owner" title="' + esc(when + (n.local_ip_at ? ' (' + n.local_ip_at + ')' : '')) + '">' +
+        esc(n.local_ip) + ' &middot; ' + esc(when) + '</span>';
+    };
+    const state = n => {
+      if (n.source === 'config') return '<span class="inv-owner">static (config)</span>';
+      const cls = n.online ? ' ok' : ' err';
+      const txt = n.self ? 'this machine' : (n.online ? 'online'
+        : 'offline' + (n.last_seen ? ' &middot; ' + esc(_homelabAgo(n.last_seen)) : ''));
+      return '<span class="site-dot' + cls + '"></span> ' + txt;
+    };
+    const notes = [];
+    if (d.error) notes.push(esc(d.error) + ' &mdash; showing config rows only');
+    if (d.hidden) notes.push(d.hidden + ' machine' + (d.hidden === 1 ? '' : 's') + ' offline longer than ' +
+      'the <code>homelab.offline_days</code> cutoff hidden');
     root.innerHTML = '<div class="inv-table-wrap" style="border-top:1px solid var(--border);border-radius:8px">' +
-      '<table class="inv-table"><thead><tr><th>Node</th><th>Role</th><th>Local IP</th><th>Tailscale IP</th></tr></thead><tbody>' +
+      '<table class="inv-table"><thead><tr><th>Machine</th><th>Role</th><th>Status</th><th>LAN IP</th><th>Tailscale IP</th></tr></thead><tbody>' +
       d.nodes.map(n => '<tr><td><span class="inv-model-name">' + esc(n.name) + '</span></td>' +
-        '<td>' + esc(n.role) + '</td><td>' + ip(n.local_ip) + '</td><td>' + ip(n.tailscale_ip) + '</td></tr>').join('') +
-      '</tbody></table></div>';
+        '<td>' + esc(n.role) + '</td><td>' + state(n) + '</td><td>' + lan(n) + '</td><td>' + ip(n.tailscale_ip) + '</td></tr>').join('') +
+      '</tbody></table></div>' +
+      (notes.length ? '<div class="page-sub" style="margin-top:8px">' + notes.join(' &middot; ') + '</div>' : '');
   } catch(e) {
     root.innerHTML = '<div class="empty"><div class="empty-icon">&#9888;</div>' +
       '<div class="empty-text">Could not load homelab &middot; ' + esc(e.message) + '</div></div>';

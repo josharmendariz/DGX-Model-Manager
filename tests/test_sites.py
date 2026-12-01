@@ -18,6 +18,11 @@ def _isolated_sites(monkeypatch):
     """No discovery, no cache bleed between tests — /api/sites memoises."""
     monkeypatch.setattr(appmod, "_SITES_DISCOVERY", {"enabled": False})
     appmod._SITES_CACHE.update({"at": 0.0, "payload": None})
+    monkeypatch.setattr(appmod, "_K8S_LINK_HOST_LAST", "")
+
+    async def no_tailnet():
+        return None
+    monkeypatch.setattr(appmod, "_tailnet_status", no_tailnet)
     yield
     appmod._SITES_CACHE.update({"at": 0.0, "payload": None})
 
@@ -334,7 +339,7 @@ async def test_discover_sites_merges_overlay_and_drops_dead_ports(monkeypatch):
     assert sites["Remote"]["url"] == "https://example.com/x"
     assert sites["Gone"]["reachable"] is False
     assert d["discovery"] == {"enabled": True, "host": {"ok": True, "error": ""},
-                              "kubernetes": {"ok": True, "error": ""},
+                              "kubernetes": {"ok": True, "error": "", "link_host": ""},
                               "candidates": 5, "ui": 3, "api": 1}
 
 
@@ -378,19 +383,245 @@ async def test_discover_sites_survives_missing_kubectl(monkeypatch):
     _stub_probes(monkeypatch, {3000: ("ui", "Spark Dashboard")})
     d = await appmod._discover_sites("h")
     assert [s["name"] for s in d["sites"]] == ["Spark Dashboard"]
-    assert d["discovery"]["kubernetes"] == {"ok": False, "error": "kubectl: not found"}
+    assert d["discovery"]["kubernetes"] == {"ok": False, "error": "kubectl: not found",
+                                            "link_host": ""}
+
+
+# ── Discovery: NodePorts link to the control-plane node ──────────────────────
+
+def _node(name, ip, control_plane=False):
+    labels = {"node-role.kubernetes.io/control-plane": "true"} if control_plane else {}
+    return {"kind": "Node", "metadata": {"name": name, "labels": labels},
+            "status": {"addresses": [{"type": "InternalIP", "address": ip},
+                                     {"type": "Hostname", "address": name}]}}
+
+
+def test_parse_k8s_link_host_picks_control_plane_internal_ip():
+    payload = {"items": [_node("gb10", "100.115.54.83"),
+                         _node("controlplane", "100.92.70.98", control_plane=True),
+                         {"kind": "Service", "metadata": {"name": "x"}, "spec": {}}]}
+    assert appmod._parse_k8s_link_host(payload) == "100.92.70.98"
+    assert appmod._parse_k8s_link_host({"items": [_node("w", "192.0.2.1")]}) == ""
+
+
+def test_parse_nodeport_services_ignores_nodes():
+    payload = {"items": [_node("controlplane", "100.92.70.98", True),
+                         {"kind": "Service", "metadata": {"name": "g", "namespace": "n"},
+                          "spec": {"ports": [{"nodePort": 30000}]}}]}
+    assert appmod._parse_nodeport_services(payload) == [
+        {"port": 30000, "svc": "g", "namespace": "n"}]
+
+
+def test_build_candidates_probes_and_links_nodeports_on_k8s_host(monkeypatch):
+    monkeypatch.setattr(appmod, "_SITES_DISCOVERY", {})
+    cands = appmod._build_candidates(
+        [{"addr": "0.0.0.0", "port": 3000, "proc": "node"}],
+        [{"port": 30080, "svc": "openwebui", "namespace": "llm-inference"}],
+        k8s_host="100.92.70.98")
+    assert cands[30080]["probe_host"] == "100.92.70.98"
+    assert cands[30080]["bind_addr"] == "100.92.70.98"
+    assert cands[3000]["probe_host"] == "127.0.0.1"     # host listeners untouched
+
+
+@pytest.mark.asyncio
+async def test_discover_sites_links_k8s_overlays_to_control_plane(monkeypatch):
+    """The regression: config overlays for NodePort UIs were resolved against
+    this box (GB10), where NodePorts time out. Up or down, they must point at
+    the control-plane node the cluster reports."""
+    monkeypatch.setattr(appmod, "_SITES_DISCOVERY", {"enabled": True, "kubernetes": True})
+    monkeypatch.setattr(appmod, "_SITES_BASE", "")
+    monkeypatch.setattr(appmod, "APP_HOST", "100.115.54.83")
+    monkeypatch.setattr(appmod, "_SITES", [
+        {"name": "OpenWebUI", "port": 30080},
+        {"name": "Grafana", "port": 30000},
+        {"name": "Spark Dashboard", "port": 3000},
+    ])
+
+    async def listeners():
+        return {"ok": True, "error": "", "rows": [{"addr": "0.0.0.0", "port": 3000, "proc": "n"}]}
+
+    async def nodeports():
+        return {"ok": True, "error": "", "host": "100.92.70.98", "rows": [
+            {"port": 30080, "svc": "openwebui", "namespace": "llm-inference"},
+            {"port": 30000, "svc": "grafana", "namespace": "grafana"}]}
+
+    monkeypatch.setattr(appmod, "_discover_listeners", listeners)
+    monkeypatch.setattr(appmod, "_discover_nodeports", nodeports)
+    # Grafana is down this sweep: it must still link to the control plane.
+    _stub_probes(monkeypatch, {3000: ("ui", "Spark"), 30080: ("ui", "Open WebUI")})
+    _stub_reachable(monkeypatch, False)
+
+    d = await appmod._discover_sites("req-host")
+    sites = {s["name"]: s for s in d["sites"]}
+    assert sites["OpenWebUI"]["url"] == "http://100.92.70.98:30080"
+    assert sites["Grafana"]["url"] == "http://100.92.70.98:30000"
+    assert sites["Grafana"]["reachable"] is False
+    assert sites["Spark Dashboard"]["url"] == "http://100.115.54.83:3000"
+    assert d["discovery"]["kubernetes"]["link_host"] == "100.92.70.98"
+
+
+@pytest.mark.asyncio
+async def test_discover_sites_kubernetes_host_override_wins(monkeypatch):
+    monkeypatch.setattr(appmod, "_SITES_DISCOVERY",
+                        {"enabled": True, "kubernetes_host": "cp"})
+    monkeypatch.setattr(appmod, "_SITES_HOSTS", {"cp": "192.0.2.7"})
+    monkeypatch.setattr(appmod, "_SITES", [])
+
+    async def listeners():
+        return {"ok": True, "error": "", "rows": []}
+
+    async def nodeports():
+        return {"ok": True, "error": "", "host": "100.92.70.98",
+                "rows": [{"port": 30080, "svc": "openwebui", "namespace": "x"}]}
+
+    monkeypatch.setattr(appmod, "_discover_listeners", listeners)
+    monkeypatch.setattr(appmod, "_discover_nodeports", nodeports)
+    _stub_probes(monkeypatch, {30080: ("ui", "Open WebUI")})
+    sites = (await appmod._discover_sites("h"))["sites"]
+    assert sites[0]["url"] == "http://192.0.2.7:30080"
+
+
+def test_sites_named_host_resolves_through_live_tailnet(monkeypatch):
+    async def tailnet():
+        return TAILNET
+    monkeypatch.setattr(appmod, "_tailnet_status", tailnet)
+    monkeypatch.setattr(appmod, "_SITES_HOSTS", {})
+    monkeypatch.setattr(appmod, "_SITES",
+                        [{"name": "Hermes", "host": "controlplane", "port": 8787}])
+    _stub_reachable(monkeypatch, True)
+    assert _client().get("/api/sites").json()["sites"][0]["url"] == "http://100.92.70.98:8787"
 
 
 # ── Homelab tab ──────────────────────────────────────────────────────────────
 
-def test_homelab_default_nodes_listed_with_both_ips():
-    nodes = {n["name"]: n for n in _client().get("/api/homelab").json()["nodes"]}
-    assert set(nodes) == {"controlplane", "gb10", "dailydriver", "raspberrypi"}
-    assert all(n["local_ip"] and n["tailscale_ip"] for n in nodes.values())
+TAILNET = {
+    "Self": {"HostName": "gb10", "DNSName": "gb10.tailnet.ts.net.", "OS": "linux",
+             "TailscaleIPs": ["100.115.54.83", "fd7a::1"], "Online": True,
+             "CurAddr": "", "LastSeen": "0001-01-01T00:00:00Z"},
+    "Peer": {
+        "a": {"HostName": "controlplane", "DNSName": "controlplane.tailnet.ts.net.",
+              "OS": "linux", "TailscaleIPs": ["100.92.70.98"], "Online": True,
+              "CurAddr": "192.168.68.78:41641", "LastSeen": "0001-01-01T00:00:00Z"},
+        "b": {"HostName": "dailydriver", "DNSName": "dailydriver-1.tailnet.ts.net.",
+              "OS": "windows", "TailscaleIPs": ["100.127.206.11"], "Online": True,
+              "CurAddr": "", "LastSeen": "2026-11-27T12:30:00Z"},
+        "c": {"HostName": "localhost", "DNSName": "iphone172-1.tailnet.ts.net.",
+              "OS": "iOS", "TailscaleIPs": ["100.91.254.94"], "Online": True,
+              "CurAddr": "203.0.113.9:41641", "LastSeen": "2026-11-27T16:00:00Z"},
+        "d": {"HostName": "raspberrypi", "DNSName": "raspberrypi.tailnet.ts.net.",
+              "OS": "linux", "TailscaleIPs": ["100.126.244.108"], "Online": False,
+              "CurAddr": "", "LastSeen": "2026-11-20T15:36:00Z"},
+        "e": {"HostName": "OldBox", "DNSName": "oldbox.tailnet.ts.net.",
+              "OS": "windows", "TailscaleIPs": ["100.75.157.27"], "Online": False,
+              "CurAddr": "", "LastSeen": "2026-08-15T04:47:43Z"},
+    },
+}
+NOW = appmod.datetime(2026, 11, 28, 4, 0, tzinfo=appmod.timezone.utc)
+LAN = appmod.ipaddress.ip_network("192.168.68.0/22")
 
 
-def test_homelab_config_override_and_optional_tailscale_ip(monkeypatch):
-    monkeypatch.setattr(appmod, "_HOMELAB_NODES", [
-        {"name": "nas", "local_ip": "192.0.2.9"}, {"role": "nameless, dropped"}])
-    assert _client().get("/api/homelab").json()["nodes"] == [
-        {"name": "nas", "role": "", "local_ip": "192.0.2.9", "tailscale_ip": ""}]
+def _homelab(monkeypatch, seen=None, cfg=None):
+    monkeypatch.setattr(appmod, "_HOMELAB_CFG", cfg or {})
+    seen = {} if seen is None else seen
+    rows, hidden, dirty = appmod._build_homelab(TAILNET, "192.168.68.76", LAN, seen, NOW)
+    return {r["name"]: r for r in rows}, hidden, dirty, seen
+
+
+def test_homelab_addresses_come_from_the_tailnet(monkeypatch):
+    rows, hidden, dirty, seen = _homelab(monkeypatch)
+    assert rows["gb10"]["self"] and rows["gb10"]["local_ip"] == "192.168.68.76"
+    assert rows["controlplane"]["local_ip"] == "192.168.68.78"
+    assert rows["controlplane"]["local_ip_live"] is True
+    assert rows["controlplane"]["tailscale_ip"] == "100.92.70.98"
+    assert rows["controlplane"]["role"] == "k3s control plane"
+    # roles match the OS hostname too: dailydriver-1 is "dailydriver"
+    assert rows["dailydriver-1"]["role"] == "Daily-driver PC"
+    # a direct path that is not on this LAN is not a LAN address
+    assert rows["iphone172-1"]["local_ip"] == ""
+    # first sight of a LAN address is remembered
+    assert dirty and seen["controlplane"]["local_ip"] == "192.168.68.78"
+
+
+def test_homelab_idle_peer_shows_last_seen_lan_address_dated(monkeypatch):
+    rows, *_ = _homelab(monkeypatch, seen={
+        "dailydriver-1": {"local_ip": "192.168.68.60", "at": "2026-11-27T12:00:00+00:00"}})
+    dd = rows["dailydriver-1"]
+    assert dd["local_ip"] == "192.168.68.60"
+    assert dd["local_ip_live"] is False
+    assert dd["local_ip_at"] == "2026-11-27T12:00:00+00:00"
+
+
+def test_homelab_changed_lan_address_replaces_the_remembered_one(monkeypatch):
+    rows, _, dirty, seen = _homelab(monkeypatch, seen={
+        "controlplane": {"local_ip": "192.168.68.73", "at": "2026-11-27T23:59:00+00:00"}})
+    assert rows["controlplane"]["local_ip"] == "192.168.68.78"
+    assert dirty and seen["controlplane"]["local_ip"] == "192.168.68.78"
+
+
+def test_homelab_unchanged_address_is_not_rewritten_every_request(monkeypatch):
+    _, _, dirty, _ = _homelab(monkeypatch, seen={
+        "gb10": {"local_ip": "192.168.68.76", "at": "2026-11-28T03:50:00+00:00"},
+        "controlplane": {"local_ip": "192.168.68.78", "at": "2026-11-28T03:50:00+00:00"}})
+    assert dirty is False
+
+
+def test_homelab_hides_long_offline_unroled_machines(monkeypatch):
+    rows, hidden, *_ = _homelab(monkeypatch)
+    assert "oldbox" not in rows and hidden == 1
+    assert rows["raspberrypi"]["online"] is False          # 8 days: still shown
+    assert rows["raspberrypi"]["last_seen"] == "2026-11-20T15:36:00Z"
+    # a role keeps a machine visible however long it has been away
+    rows, hidden, *_ = _homelab(monkeypatch, cfg={"roles": {"OldBox": "Archive"}})
+    assert rows["oldbox"]["role"] == "Archive" and hidden == 0
+
+
+def test_homelab_legacy_nodes_give_roles_and_static_rows(monkeypatch):
+    rows, *_ = _homelab(monkeypatch, cfg={"nodes": [
+        {"name": "raspberrypi", "role": "Helix", "local_ip": "192.168.68.72"},
+        {"name": "nas", "role": "Storage", "local_ip": "192.0.2.9"},
+        {"role": "nameless, dropped"}]})
+    # on the tailnet: role used, typed-in address ignored in favour of live data
+    assert rows["raspberrypi"]["role"] == "Helix"
+    assert rows["raspberrypi"]["source"] == "tailscale"
+    assert rows["raspberrypi"]["local_ip"] == ""
+    # not on the tailnet: shown as a static row, marked as such
+    assert rows["nas"]["source"] == "config" and rows["nas"]["local_ip"] == "192.0.2.9"
+    assert len(rows) == 6
+
+
+def test_peer_lan_ip_rules():
+    assert appmod._peer_lan_ip({"CurAddr": "192.168.68.60:41641"}, LAN) == "192.168.68.60"
+    assert appmod._peer_lan_ip({"CurAddr": "10.0.0.5:41641"}, LAN) == ""
+    assert appmod._peer_lan_ip({"CurAddr": "[fd00::1]:41641"}, LAN) == ""
+    assert appmod._peer_lan_ip({"CurAddr": ""}, LAN) == ""
+    # LAN unknown: any private, non-CGNAT address
+    assert appmod._peer_lan_ip({"CurAddr": "10.0.0.5:41641"}, None) == "10.0.0.5"
+    assert appmod._peer_lan_ip({"CurAddr": "100.70.0.1:41641"}, None) == ""
+
+
+def test_homelab_endpoint_without_tailscale_reports_it(monkeypatch, tmp_path):
+    monkeypatch.setattr(appmod, "_HOMELAB_CFG", {"nodes": [{"name": "nas", "local_ip": "192.0.2.9"}]})
+    monkeypatch.setattr(appmod, "_HOMELAB_SEEN_FILE", tmp_path / "seen.json")
+
+    async def no_lan():
+        return "", None
+    monkeypatch.setattr(appmod, "_local_lan", no_lan)
+    d = _client().get("/api/homelab").json()
+    assert d["source"] == "config" and d["error"]
+    assert [n["name"] for n in d["nodes"]] == ["nas"]
+
+
+def test_homelab_endpoint_persists_seen_addresses(monkeypatch, tmp_path):
+    async def tailnet():
+        return TAILNET
+
+    async def lan():
+        return "192.168.68.76", LAN
+    monkeypatch.setattr(appmod, "_tailnet_status", tailnet)
+    monkeypatch.setattr(appmod, "_local_lan", lan)
+    monkeypatch.setattr(appmod, "_HOMELAB_CFG", {})
+    seen_file = tmp_path / "seen.json"
+    monkeypatch.setattr(appmod, "_HOMELAB_SEEN_FILE", seen_file)
+    d = _client().get("/api/homelab").json()
+    assert d["source"] == "tailscale"
+    assert appmod.json.loads(seen_file.read_text())["controlplane"]["local_ip"] == "192.168.68.78"

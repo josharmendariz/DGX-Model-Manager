@@ -10,6 +10,7 @@ import difflib
 import fnmatch
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -1869,21 +1870,28 @@ _SITES_CACHE: dict = {"at": 0.0, "payload": None}
 _SITES_LOCK = asyncio.Lock()
 
 
-def _resolve_site_url(site: dict, request_host: str) -> str:
+def _resolve_site_url(site: dict, request_host: str,
+                      tailnet: Optional[dict] = None) -> str:
     """Resolve one sites entry to a full URL — verbatim "url" wins, otherwise
     scheme://base:port where base is the entry's "host" → app.sites_base →
-    app.host → request host, each run through the "hosts" alias map."""
+    app.host → request host. A named host goes through the "hosts" alias map
+    first, then the live tailnet (a machine name → its Tailscale IP today), so
+    a tailnet machine needs no hard-coded address anywhere."""
     if site.get("url"):
         return site["url"]
     named = site.get("host")
-    if named and named not in _SITES_HOSTS:
+    tailnet = tailnet or {}
+    if named and named not in _SITES_HOSTS and named.lower() not in tailnet:
         # An unmapped "host" still works as a literal hostname, but the key
         # exists for aliases — an unrecognised one is usually a typo or a
         # machine nobody added to the map.
         _logger.warning("Site %r uses unknown host alias %r — using it literally",
                         site.get("name", ""), named)
     host = named or _SITES_BASE or APP_HOST
-    host = _SITES_HOSTS.get(host, host)
+    if host in _SITES_HOSTS:
+        host = _SITES_HOSTS[host]
+    elif named and named.lower() in tailnet:
+        host = tailnet[named.lower()]
     if not host or host == "0.0.0.0":
         host = request_host or "127.0.0.1"
     return f"{site.get('scheme', 'http')}://{host}:{site.get('port')}"
@@ -1923,6 +1931,8 @@ def _parse_nodeport_services(payload: dict) -> list[dict]:
     """Flatten `kubectl get svc -A -o json` down to NodePort exposures."""
     out = []
     for item in payload.get("items", []) or []:
+        if item.get("kind", "Service") != "Service":
+            continue
         meta = item.get("metadata", {})
         for port in item.get("spec", {}).get("ports", []) or []:
             if port.get("nodePort"):
@@ -1939,23 +1949,63 @@ async def _discover_listeners() -> dict:
     return {"ok": True, "rows": _parse_ss_listeners(r.stdout), "error": ""}
 
 
+_CONTROL_PLANE_LABELS = ("node-role.kubernetes.io/control-plane",
+                         "node-role.kubernetes.io/master")
+
+
+def _parse_k8s_link_host(payload: dict) -> str:
+    """The address NodePort links should use: the control-plane node's
+    InternalIP, read from the cluster itself so it follows the node wherever
+    it moves. A NodePort is nominally open on every node, but this box can be
+    an agent whose cross-node path to the pods does not work (GB10 → the
+    controlplane-hosted pods times out), so linking a NodePort to *this* host
+    produced dashboard cards that looked fine in config and never loaded."""
+    best = ""
+    for item in sorted(payload.get("items", []) or [],
+                       key=lambda i: i.get("metadata", {}).get("name", "")):
+        if item.get("kind") != "Node":
+            continue
+        labels = item.get("metadata", {}).get("labels", {}) or {}
+        if not any(lbl in labels for lbl in _CONTROL_PLANE_LABELS):
+            continue
+        addrs = {a.get("type"): a.get("address")
+                 for a in item.get("status", {}).get("addresses", []) or []}
+        best = addrs.get("InternalIP") or addrs.get("ExternalIP") or ""
+        if best:
+            break
+    return best
+
+
+# Last control-plane address kubectl reported. A kubectl hiccup must not
+# send NodePort links back to the wrong machine for one refresh.
+_K8S_LINK_HOST_LAST = ""
+
+
 async def _discover_nodeports() -> dict:
-    r = await _run("kubectl", "get", "svc", "-A", "-o", "json", timeout=8)
+    global _K8S_LINK_HOST_LAST
+    r = await _run("kubectl", "get", "svc,nodes", "-A", "-o", "json", timeout=8)
     if r.returncode != 0:
-        return {"ok": False, "rows": [], "error": (r.stderr or r.stdout).strip() or "kubectl failed"}
+        return {"ok": False, "rows": [], "host": _K8S_LINK_HOST_LAST,
+                "error": (r.stderr or r.stdout).strip() or "kubectl failed"}
     try:
-        return {"ok": True, "rows": _parse_nodeport_services(json.loads(r.stdout)), "error": ""}
+        payload = json.loads(r.stdout)
+        host = _parse_k8s_link_host(payload) or _K8S_LINK_HOST_LAST
+        _K8S_LINK_HOST_LAST = host
+        return {"ok": True, "rows": _parse_nodeport_services(payload), "host": host, "error": ""}
     except Exception as e:
-        return {"ok": False, "rows": [], "error": str(e)}
+        return {"ok": False, "rows": [], "host": _K8S_LINK_HOST_LAST, "error": str(e)}
 
 
-def _build_candidates(listeners: list[dict], nodeports: list[dict]) -> dict:
+def _build_candidates(listeners: list[dict], nodeports: list[dict],
+                      k8s_host: str = "") -> dict:
     """Collapse both discovery sources into one candidate per port.
 
     probe_host is where *we* reach it (a wildcard bind is probed on loopback);
     bind_addr is what the browser must use — a service bound only to the tailnet
     address, like this app itself, is unreachable at 127.0.0.1 and its card has
-    to link to that address rather than to the configured site base.
+    to link to that address rather than to the configured site base. A
+    NodePort is probed and linked on k8s_host (the control-plane node) when
+    one is known, for the same reason: that is where it actually answers.
     """
     excluded = _DISCOVERY_SKIP_PORTS | set(_SITES_DISCOVERY.get("exclude_ports") or [])
     forced = set(_SITES_DISCOVERY.get("include_ports") or [])
@@ -1991,6 +2041,8 @@ def _build_candidates(listeners: list[dict], nodeports: list[dict]) -> dict:
                                     "svc": "", "namespace": "", "bind_addr": ""})
         c["source"] = "k8s"
         c["svc"], c["namespace"] = row["svc"], row["namespace"]
+        if k8s_host:
+            c["bind_addr"] = k8s_host
     for c in cands.values():
         c["probe_host"] = c["bind_addr"] or "127.0.0.1"
     return cands
@@ -2068,13 +2120,19 @@ async def _discover_sites(request_host: str) -> dict:
             overlay[int(s["port"])] = s
 
     listeners = {"ok": False, "rows": [], "error": "discovery disabled"}
-    nodeports = {"ok": False, "rows": [], "error": "disabled"}
+    nodeports = {"ok": False, "rows": [], "host": "", "error": "disabled"}
     if _SITES_DISCOVERY.get("enabled", True):
         listeners = await _discover_listeners()
         if _SITES_DISCOVERY.get("kubernetes", True):
             nodeports = await _discover_nodeports()
 
-    cands = _build_candidates(listeners["rows"], nodeports["rows"])
+    # An explicit kubernetes_host (alias or address) wins; otherwise the
+    # control-plane node the cluster itself reports.
+    k8s_host = _SITES_DISCOVERY.get("kubernetes_host") or nodeports.get("host") or ""
+    k8s_host = _SITES_HOSTS.get(k8s_host, k8s_host)
+    k8s_ports = {row["port"] for row in nodeports["rows"]}
+
+    cands = _build_candidates(listeners["rows"], nodeports["rows"], k8s_host)
     base_host = _SITES_BASE or APP_HOST
     if not base_host or base_host == "0.0.0.0":
         base_host = request_host or "127.0.0.1"
@@ -2117,7 +2175,19 @@ async def _discover_sites(request_host: str) -> dict:
     # dashboard that is currently down. Probed individually so the dot is honest.
     leftovers = pinned + [s for p, s in overlay.items() if p not in seen_ports]
     if leftovers:
-        urls = [_resolve_site_url(s, request_host) for s in leftovers]
+        tailnet = {}
+        if any(s.get("host") and s["host"] not in _SITES_HOSTS for s in leftovers):
+            tailnet = _tailnet_hosts(await _tailnet_status())
+
+        def resolve(s: dict) -> str:
+            # A down NodePort still belongs on the control-plane node — falling
+            # back to this box's address would link it somewhere it never was.
+            if (not s.get("url") and not s.get("host") and k8s_host
+                    and str(s.get("port", "")).isdigit() and int(s["port"]) in k8s_ports):
+                return f"{s.get('scheme', 'http')}://{k8s_host}:{s['port']}"
+            return _resolve_site_url(s, request_host, tailnet)
+
+        urls = [resolve(s) for s in leftovers]
         checks = await asyncio.gather(*(_site_reachable(u) for u in urls))
         for s, url, ok in zip(leftovers, urls, checks):
             sites.append({
@@ -2132,7 +2202,8 @@ async def _discover_sites(request_host: str) -> dict:
         "discovery": {
             "enabled": bool(_SITES_DISCOVERY.get("enabled", True)),
             "host": {"ok": listeners["ok"], "error": listeners["error"]},
-            "kubernetes": {"ok": nodeports["ok"], "error": nodeports["error"]},
+            "kubernetes": {"ok": nodeports["ok"], "error": nodeports["error"],
+                           "link_host": k8s_host},
             "candidates": len(cands),
             **counts,
         },
@@ -2167,33 +2238,222 @@ async def get_sites(request: Request, refresh: int = 0):
     return payload
 
 
+# ── Tailnet ─────────────────────────────────────────────────────────────────
+# `tailscale status --json` is the live source for every machine's name,
+# Tailscale address, online state and current direct LAN path. The Homelab tab
+# and named-host site links both read it, so neither carries addresses that a
+# DHCP lease or a re-added node can silently invalidate.
+
+_TAILNET_TTL_S = 30.0
+_TAILNET_CACHE: dict = {"at": 0.0, "data": None}
+
+
+async def _tailnet_status() -> Optional[dict]:
+    """Cached `tailscale status --json`, or None when tailscale is unavailable."""
+    now = _time.monotonic()
+    if _TAILNET_CACHE["at"] and now - _TAILNET_CACHE["at"] < _TAILNET_TTL_S:
+        return _TAILNET_CACHE["data"]
+    data = None
+    try:
+        r = await _run("tailscale", "status", "--json", timeout=5)
+        if r.returncode == 0:
+            data = json.loads(r.stdout)
+    except (OSError, ValueError):
+        data = None
+    _TAILNET_CACHE.update(at=now, data=data)
+    return data
+
+
+def _tailnet_label(peer: dict) -> str:
+    """The MagicDNS name (what people type), falling back to the OS hostname —
+    an iPhone reports its hostname as "localhost", its DNS label is useful."""
+    dns = (peer.get("DNSName") or "").split(".")[0]
+    return (dns or peer.get("HostName") or "").lower()
+
+
+def _tailnet_ipv4(peer: dict) -> str:
+    return next((ip for ip in peer.get("TailscaleIPs") or [] if ":" not in ip), "")
+
+
+def _tailnet_peers(status: Optional[dict]) -> list[dict]:
+    """Self first, then every peer, each tagged with "_self"."""
+    if not status:
+        return []
+    out = []
+    if status.get("Self"):
+        out.append({**status["Self"], "_self": True})
+    out += [{**p, "_self": False} for p in (status.get("Peer") or {}).values()]
+    return out
+
+
+def _tailnet_hosts(status: Optional[dict]) -> dict:
+    """Machine name (DNS label and OS hostname, lower-cased) → Tailscale IPv4."""
+    out: dict[str, str] = {}
+    for p in _tailnet_peers(status):
+        ip = _tailnet_ipv4(p)
+        if not ip:
+            continue
+        for name in (_tailnet_label(p), (p.get("HostName") or "").lower()):
+            if name:
+                out.setdefault(name, ip)
+    return out
+
+
 # ── Homelab ─────────────────────────────────────────────────────────────────
 # The System > Homelab tab: one row per machine with its LAN and Tailscale
-# address. A static inventory, not discovery — override it with a top-level
-# "homelab": {"nodes": [...]} in config.json. tailscale_ip is optional: a node
-# that is not on the tailnet just leaves it out.
+# address, built live from the tailnet — never from a typed-in table, which is
+# what this tab used to be and why it showed three dead LAN addresses.
+#
+#   LAN address  this box: the source address of its default route.
+#                peers: Tailscale's current direct path (CurAddr) when it lies
+#                on this box's LAN. An idle peer has no direct path, so the
+#                last one seen is shown with its date instead of a guess.
+#
+# config.json "homelab" (all optional):
+#   roles         {"machine": "role"} — matched against the MagicDNS name or
+#                 the OS hostname
+#   offline_days  hide unroled machines offline longer than this (default 14)
+#   nodes         legacy [{name, role, local_ip, tailscale_ip}] list: its
+#                 roles are honoured, and entries not on the tailnet are shown
+#                 as static rows, marked as such
 
-_HOMELAB_DEFAULT_NODES = [
-    {"name": "controlplane", "role": "k3s control plane",
-     "local_ip": "192.168.68.73", "tailscale_ip": "100.92.70.98"},
-    {"name": "gb10", "role": "DGX Spark (inference)",
-     "local_ip": "192.168.68.67", "tailscale_ip": "100.115.54.83"},
-    {"name": "dailydriver", "role": "Daily-driver PC",
-     "local_ip": "192.168.68.56", "tailscale_ip": "100.127.206.11"},
-    {"name": "raspberrypi", "role": "Helix",
-     "local_ip": "192.168.68.72", "tailscale_ip": "100.126.244.108"},
-]
-_HOMELAB_NODES = (_app_config.get("homelab") or {}).get("nodes") or _HOMELAB_DEFAULT_NODES
+_HOMELAB_CFG = _app_config.get("homelab") or {}
+_HOMELAB_DEFAULT_ROLES = {
+    "controlplane": "k3s control plane",
+    "gb10": "DGX Spark (inference)",
+    "dailydriver": "Daily-driver PC",
+}
+_HOMELAB_SEEN_FILE = _APP_DIR / "homelab_seen.json"
+_HOMELAB_SEEN_REWRITE_S = 3600
+
+
+def _homelab_roles() -> dict:
+    roles = dict(_HOMELAB_DEFAULT_ROLES)
+    for n in _HOMELAB_CFG.get("nodes") or []:
+        if isinstance(n, dict) and n.get("name") and n.get("role"):
+            roles[n["name"].lower()] = n["role"]
+    for k, v in (_HOMELAB_CFG.get("roles") or {}).items():
+        roles[str(k).lower()] = str(v)
+    return roles
+
+
+async def _local_lan() -> tuple[str, Optional[ipaddress.IPv4Network]]:
+    """This box's LAN address and network, from its default route."""
+    try:
+        r = await _run("ip", "-j", "-4", "route", "get", "1.1.1.1", timeout=3)
+        route = json.loads(r.stdout)[0] if r.returncode == 0 else {}
+        src, dev = route.get("prefsrc", ""), route.get("dev", "")
+        if not src:
+            return "", None
+        r = await _run("ip", "-j", "-4", "addr", "show", "dev", dev, timeout=3)
+        for iface in json.loads(r.stdout) if r.returncode == 0 else []:
+            for a in iface.get("addr_info") or []:
+                if a.get("local") == src:
+                    return src, ipaddress.ip_network(f"{src}/{a['prefixlen']}", strict=False)
+        return src, None
+    except (OSError, ValueError, KeyError, IndexError):
+        return "", None
+
+
+def _peer_lan_ip(peer: dict, lan_net) -> str:
+    """The peer's LAN address if Tailscale is talking to it directly over this
+    LAN right now; "" when relayed, idle, or the path is off-LAN."""
+    cur = peer.get("CurAddr") or ""
+    host = cur.rpartition(":")[0] if cur.count(":") == 1 else ""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return ""
+    if lan_net is not None:
+        return host if ip in lan_net else ""
+    return host if ip.is_private and ip not in ipaddress.ip_network("100.64.0.0/10") else ""
+
+
+def _read_homelab_seen() -> dict:
+    try:
+        return json.loads(_HOMELAB_SEEN_FILE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _build_homelab(status: Optional[dict], self_lan: str, lan_net,
+                   seen: dict, now: datetime) -> tuple[list[dict], int, bool]:
+    """Rows for the tab, how many long-offline machines were hidden, and
+    whether `seen` (last LAN address per machine) changed."""
+    roles = _homelab_roles()
+    offline_days = float(_HOMELAB_CFG.get("offline_days", 14))
+    now_iso = now.isoformat(timespec="seconds")
+    rows, hidden, dirty = [], 0, False
+    for p in _tailnet_peers(status):
+        name = _tailnet_label(p)
+        if not name:
+            continue
+        role = roles.get(name) or roles.get((p.get("HostName") or "").lower(), "")
+        online = bool(p["_self"] or p.get("Online"))
+        last_seen = "" if online else (p.get("LastSeen") or "")
+        if last_seen.startswith("0001-"):
+            last_seen = ""
+        if not online and not role and last_seen:
+            try:
+                age_d = (now - datetime.fromisoformat(last_seen.replace("Z", "+00:00"))).days
+            except ValueError:
+                age_d = 0
+            if age_d > offline_days:
+                hidden += 1
+                continue
+        live_ip = self_lan if p["_self"] else _peer_lan_ip(p, lan_net)
+        prev = seen.get(name) or {}
+        if live_ip:
+            stale = prev.get("local_ip") != live_ip
+            if not stale:
+                try:
+                    stale = (now - datetime.fromisoformat(prev["at"])).total_seconds() \
+                        > _HOMELAB_SEEN_REWRITE_S
+                except (KeyError, ValueError):
+                    stale = True
+            if stale:
+                seen[name] = {"local_ip": live_ip, "at": now_iso}
+                dirty = True
+        rows.append({
+            "name": name, "role": role, "os": p.get("OS") or "",
+            "self": p["_self"], "online": online, "last_seen": last_seen,
+            "tailscale_ip": _tailnet_ipv4(p),
+            "local_ip": live_ip or prev.get("local_ip", ""),
+            "local_ip_live": bool(live_ip),
+            "local_ip_at": "" if live_ip else prev.get("at", ""),
+            "source": "tailscale",
+        })
+    on_tailnet = {r["name"] for r in rows} | set(_tailnet_hosts(status))
+    for n in _HOMELAB_CFG.get("nodes") or []:
+        if isinstance(n, dict) and n.get("name") and n["name"].lower() not in on_tailnet:
+            rows.append({
+                "name": n["name"], "role": n.get("role") or "", "os": "",
+                "self": False, "online": None, "last_seen": "",
+                "tailscale_ip": n.get("tailscale_ip") or "",
+                "local_ip": n.get("local_ip") or "", "local_ip_live": False,
+                "local_ip_at": "", "source": "config",
+            })
+    rows.sort(key=lambda r: (not r["self"], r["online"] is not True, r["name"]))
+    return rows, hidden, dirty
 
 
 @app.get("/api/homelab")
 async def get_homelab():
-    nodes = [
-        {"name": n["name"], "role": n.get("role") or "",
-         "local_ip": n.get("local_ip") or "", "tailscale_ip": n.get("tailscale_ip") or ""}
-        for n in _HOMELAB_NODES if isinstance(n, dict) and n.get("name")
-    ]
-    return {"nodes": nodes}
+    status = await _tailnet_status()
+    self_lan, lan_net = await _local_lan()
+    seen = _read_homelab_seen()
+    nodes, hidden, dirty = _build_homelab(status, self_lan, lan_net, seen,
+                                          datetime.now(timezone.utc))
+    if dirty:
+        try:
+            tmp = _HOMELAB_SEEN_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(seen, indent=2, sort_keys=True))
+            tmp.replace(_HOMELAB_SEEN_FILE)
+        except OSError as e:
+            _logger.warning("Could not save %s: %s", _HOMELAB_SEEN_FILE.name, e)
+    return {"nodes": nodes, "hidden": hidden,
+            "source": "tailscale" if status else "config",
+            "error": "" if status else "tailscale status unavailable"}
 
 
 # ── Recommendations ─────────────────────────────────────────────────────────
