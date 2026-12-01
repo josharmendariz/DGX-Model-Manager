@@ -11,6 +11,21 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 Summarised from `git log v0.2.0..main` (2026-05-14 → 2026-10-13). Planning-only
 (`.planning/`) and test-only commits are omitted.
 
+### Added
+
+- **Second-node support** — a second Spark can run its own DMM next to the first.
+  `node.served_alias` replaces the generic `vllm-active` alias that profiles serve,
+  so LiteLLM can route to each node separately, and `node.publish_binding` publishes
+  vLLM on a Tailscale address only. Both reach the profile scripts as
+  `DMM_SERVED_ALIAS` / `VLLM_PUBLISH_BINDING` and default to the old behaviour. The
+  five Qwen3.8-27B profiles and generated scripts honour them, behind a shared
+  validation guard. On a node that sets either value, DMM refuses a vLLM profile
+  that would ignore it (409, not bypassed by `force`).
+- **`litellm.mode`** (`k8s` | `systemd` | `off`) — `off` makes this instance refuse
+  to write the LiteLLM config or restart LiteLLM, so only one DMM owns the shared
+  routes. Omitted, the mode is inferred as before; an unknown value fails closed to
+  `off`. `/api/config` reports the mode and node identity.
+
 ### Fixed
 
 - **Dashboard links to Kubernetes UIs pointed at the wrong machine** — NodePort

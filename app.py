@@ -132,6 +132,77 @@ HF_CACHE_DIR      = Path(os.path.expanduser(_paths.get("hf_cache", "~/.cache/hug
 #                   "deployment": "litellm"}
 _litellm_k8s = _app_config.get("litellm_k8s", {})
 
+# Which LiteLLM backend this instance may write and restart, from config.json
+# "litellm": {"mode": ...}:
+#   "k8s"     sync LITELLM_CONFIG into the configmap and roll the deployment (needs litellm_k8s)
+#   "systemd" restart the local `litellm` unit (upstream behaviour)
+#   "off"     never write the config and never restart anything. For a second inference
+#             node whose routes are owned by another DMM: two instances writing one
+#             ConfigMap would silently overwrite each other's routes.
+# Absent: "k8s" when litellm_k8s.enabled, else "systemd", so existing configs keep
+# their behaviour. An unrecognised value fails closed to "off".
+_LITELLM_MODES = ("k8s", "systemd", "off")
+
+
+def _resolve_explicit_litellm_mode(cfg: dict) -> str | None:
+    """The configured mode, None when absent. Validated once at startup."""
+    mode = (cfg.get("litellm") or {}).get("mode")
+    if mode is None:
+        return None
+    if mode not in _LITELLM_MODES:
+        _logger.error("config litellm.mode=%r is not one of %s; treating as 'off'",
+                      mode, ", ".join(_LITELLM_MODES))
+        return "off"
+    return mode
+
+
+_LITELLM_MODE_EXPLICIT = _resolve_explicit_litellm_mode(_app_config)
+
+
+def _litellm_mode() -> str:
+    """Effective mode. Inferred from litellm_k8s at call time when not configured."""
+    if _LITELLM_MODE_EXPLICIT is not None:
+        return _LITELLM_MODE_EXPLICIT
+    return "k8s" if _litellm_k8s.get("enabled") else "systemd"
+
+# Per-node launch identity, from config.json "node". Lets a second Spark run the same
+# profiles without colliding with the first. Both values reach profile scripts as
+# environment variables, and both are unset by default, so a single-node install
+# behaves exactly as before.
+#   served_alias     -> DMM_SERVED_ALIAS: the generic alias profiles serve next to the
+#                       model's real names (default "vllm-active"). LiteLLM routes by
+#                       alias, so two nodes serving "vllm-active" are indistinguishable.
+#   publish_binding  -> VLLM_PUBLISH_BINDING: where the container publishes :8000. Only
+#                       a Tailscale address (100.64.0.0/10) on port 8000 is accepted,
+#                       matching the allow-list in the profile scripts; "8000" (every
+#                       interface) stays the default.
+_NODE_ALIAS_RE = _re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
+_NODE_BINDING_RE = _re.compile(
+    r"^100\.(?:6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}:8000$")
+
+
+def _resolve_node_env(cfg: dict) -> dict[str, str]:
+    """Validated launch environment for this node. Raises SystemExit on a bad value:
+    a typo here would otherwise publish on every interface or serve the wrong alias."""
+    node = cfg.get("node") or {}
+    env: dict[str, str] = {}
+    alias = node.get("served_alias")
+    if alias is not None:
+        if not isinstance(alias, str) or not _NODE_ALIAS_RE.match(alias):
+            raise SystemExit(f"config node.served_alias={alias!r} is invalid "
+                             "(letters, digits, . _ / -; max 128)")
+        env["DMM_SERVED_ALIAS"] = alias
+    binding = node.get("publish_binding")
+    if binding is not None:
+        if not isinstance(binding, str) or not _NODE_BINDING_RE.match(binding):
+            raise SystemExit(f"config node.publish_binding={binding!r} is invalid "
+                             "(expected <tailscale-ip>:8000)")
+        env["VLLM_PUBLISH_BINDING"] = binding
+    return env
+
+
+NODE_LAUNCH_ENV = _resolve_node_env(_app_config)
+
 # Dashboards — the tab lists every web UI actually running on this box, found
 # by discovery (host TCP listeners + Kubernetes NodePorts, see _discover_sites).
 # The "sites" array in config.json is an *overlay*, not the list: entries with a
@@ -443,9 +514,12 @@ async def _restart_litellm_backend() -> tuple[bool, str]:
 
     k8s mode: sync LITELLM_CONFIG into the configmap, then roll the deployment
     (the pod mounts the configmap read-only, so a file write alone is invisible
-    to the cluster). Default mode: restart the systemd unit (upstream behavior).
+    to the cluster). systemd mode: restart the systemd unit (upstream behavior).
+    off mode: refuse; another node owns LiteLLM.
     """
-    if _litellm_k8s.get("enabled"):
+    if _litellm_mode() == "off":
+        return False, "LiteLLM is managed by another node on this install (litellm.mode=off)"
+    if _litellm_mode() == "k8s":
         ns  = _litellm_k8s.get("namespace", "default")
         cm  = _litellm_k8s.get("configmap", "litellm-config")
         key = _litellm_k8s.get("configmap_key", "config.yaml")
@@ -480,7 +554,7 @@ async def _check_litellm_config_drift() -> str:
     An unavailable comparison must not be reported as a match. Kubernetes failures
     may contain credentials or config text, so only fixed diagnostics are logged.
     """
-    if not _litellm_k8s.get("enabled"):
+    if _litellm_mode() != "k8s":
         return "disabled"
     try:
         source = yaml.safe_load(LITELLM_CONFIG.read_text(encoding="utf-8"))
@@ -3304,8 +3378,17 @@ async def get_litellm_config():
     return cfg
 
 
+def _require_litellm_owner() -> None:
+    """409 before any write when this node does not own LiteLLM (litellm.mode=off)."""
+    if _litellm_mode() == "off":
+        raise HTTPException(
+            409, "LiteLLM is managed by another node on this install (litellm.mode=off); "
+                 "change routes on the owning node.")
+
+
 @app.post("/api/litellm/apply-wildcard", dependencies=[Depends(verify_auth)])
 async def apply_litellm_wildcard():
+    _require_litellm_owner()
     cfg = load_litellm_config()
     model_list = cfg.get("model_list", [])
 
@@ -3342,6 +3425,7 @@ async def apply_litellm_wildcard():
 
 @app.post("/api/litellm/restart", dependencies=[Depends(verify_auth)])
 async def restart_litellm():
+    _require_litellm_owner()
     _logger.info("LiteLLM restart requested")
     ok, detail = await _restart_litellm_backend()
     if not ok:
@@ -4097,6 +4181,28 @@ def _classify_script(text: str) -> str:
     return "legacy"
 
 
+def _require_node_aware_script(script: str) -> None:
+    """Refuse a vLLM profile that would ignore this node's identity.
+
+    A script that hardcodes `vllm-active` or `-p 8000:8000` silently drops a configured
+    alias or Tailscale-only binding: it serves the other node's alias or publishes on
+    every interface. force=true does not bypass this, because the result is a routing or
+    exposure change rather than a capacity risk. Unconfigured nodes skip it.
+    """
+    if not NODE_LAUNCH_ENV:
+        return
+    try:
+        text = Path(script).read_text(errors="ignore")
+    except OSError as e:
+        raise HTTPException(400, f"Cannot read profile script: {e}")
+    missing = [var for var in NODE_LAUNCH_ENV if var not in text]
+    if missing:
+        raise HTTPException(
+            409, f"Profile does not honour {', '.join(missing)}, which this node sets "
+                 f"(config.json \"node\"). Launching it would serve the wrong alias or "
+                 f"publish on every interface; update the script first.")
+
+
 async def _engine_start(req_profile: str, scan_fn, engine_name: str,
                         engine_key: str | None = None, force: bool = False,
                         recipe: str | None = None,
@@ -4132,6 +4238,8 @@ async def _engine_start(req_profile: str, scan_fn, engine_name: str,
     script = os.path.expanduser(profile.get("script", ""))
     if not Path(script).exists():
         raise HTTPException(400, f"Script not found: {script}")
+    if key == "vllm":
+        _require_node_aware_script(script)
     safe_id = _re.sub(r"[^a-zA-Z0-9._-]", "_", req_profile)
     log_path = f"/tmp/{engine_name.lower()}_{safe_id}.log"
 
@@ -4181,6 +4289,9 @@ async def _spawn_launch(key: str, engine_name: str, req_profile: str, profile: d
     # map above — it arrives in an HTTP body and lands in a bash script's environment, so
     # a known-names check is the only acceptable filter.
     env = os.environ.copy()
+    # Node identity first, so an explicit launch override (the overnight runner's
+    # loopback binding) still wins.
+    env.update(NODE_LAUNCH_ENV)
     if recipe:
         env["RECIPE"] = recipe
         _logger.info("%s recipe '%s' -> %s", engine_name, recipe, known_recipes[recipe])
@@ -6310,6 +6421,22 @@ unset _dmm_var _dmm_val
 """
 
 
+# Node identity guard, shared verbatim by generated scripts and the hand-written
+# profiles that support a second node (tests check that the copies match). Unset
+# variables reproduce single-node behaviour: alias `vllm-active`, published on every
+# interface. 127.0.0.1:18000 is the overnight runner's isolation binding.
+_NODE_ENV_GUARD = r"""# Node identity (DGX Model Manager config.json "node"); unset keeps single-node defaults.
+case "${VLLM_PUBLISH_BINDING:-8000}" in
+  8000|127.0.0.1:18000) ;;
+  *) [[ "${VLLM_PUBLISH_BINDING}" =~ ^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}:8000$ ]] \
+       || { echo "Invalid VLLM_PUBLISH_BINDING" >&2; exit 2; } ;;
+esac
+[[ "${DMM_SERVED_ALIAS:-vllm-active}" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$ ]] \
+  || { echo "Invalid DMM_SERVED_ALIAS" >&2; exit 2; }
+
+"""
+
+
 def _profile_label_args(profile_label: str, engine: str = "vllm") -> str:
     """`--label` flags that let admission identify this launch's container (05-02).
 
@@ -6411,14 +6538,14 @@ def _build_vllm_profile_script(launch_dir: Path, model_name: str | None = None) 
 
     # shlex.quote every dynamic atom (defence-in-depth behind _validate_served_name). It
     # supplies its own quoting, so these must NOT also be wrapped in double quotes —
-    # double-quoting its output would reintroduce $(...) evaluation. `vllm-active` is a
-    # literal and needs none.
+    # double-quoting its output would reintroduce $(...) evaluation. The node alias is a
+    # parameter expansion, validated by _NODE_ENV_GUARD, so it IS double-quoted.
     # One source of truth for the three placeholder defaults; the `# Derived:` header
     # renders the same dict.
     _defaults = _launch_defaults(resolved)
     arg_lines = [
         f'  --model {shlex.quote(container_model)} \\',
-        f'  --served-model-name {shlex.quote(info["name"])} {shlex.quote(info["served"])} vllm-active \\',
+        f'  --served-model-name {shlex.quote(info["name"])} {shlex.quote(info["served"])} "${{DMM_SERVED_ALIAS:-vllm-active}}" \\',
         "  --host 0.0.0.0 --port 8000 \\",
         "  --trust-remote-code --dtype auto \\",
         # Placeholders are deliberately NOT shlex.quote'd: the comment above concerns
@@ -6481,7 +6608,7 @@ def _build_vllm_profile_script(launch_dir: Path, model_name: str | None = None) 
 
     preamble = _vllm_script_preamble(
         info, launch_dir, recipe_backed=False, resolved=resolved)
-    script = preamble + _VLLM_OVERRIDE_GUARD + f"""docker run -d --name vllm_node --gpus all -p 8000:8000 \\
+    script = preamble + _VLLM_OVERRIDE_GUARD + _NODE_ENV_GUARD + f"""docker run -d --name vllm_node --gpus all -p "${{VLLM_PUBLISH_BINDING:-8000}}:8000" \\
 {chr(10).join(mounts)}
 {chr(10).join(env_lines)}
   {_profile_label_args(script_name.removesuffix(".sh").removeprefix("start_"))} \\
@@ -7214,6 +7341,9 @@ async def get_config():
             "litellm_config": str(LITELLM_CONFIG),
             "hf_cache":       str(HF_CACHE_DIR),
         },
+        "litellm": {"mode": _litellm_mode()},
+        "node": {"served_alias": NODE_LAUNCH_ENV.get("DMM_SERVED_ALIAS", "vllm-active"),
+                 "publish_binding": NODE_LAUNCH_ENV.get("VLLM_PUBLISH_BINDING", "8000")},
     }
 
 

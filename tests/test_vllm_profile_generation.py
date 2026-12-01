@@ -78,8 +78,10 @@ def test_image_and_moe_backend_are_configurable(tmp_path, monkeypatch):
 
     assert "registry.example/vllm:blackwell" in script
     assert "--moe-backend flashinfer_cutlass" in script
-    # the vllm-active alias is load-bearing for litellm routing
-    assert '--served-model-name Qwen/Qwen-MoE Qwen--Qwen-MoE vllm-active' in script
+    # the vllm-active alias is load-bearing for litellm routing; a second node overrides
+    # it through DMM_SERVED_ALIAS, and unset it must still default to vllm-active
+    assert ('--served-model-name Qwen/Qwen-MoE Qwen--Qwen-MoE '
+            '"${DMM_SERVED_ALIAS:-vllm-active}"') in script
 
 
 def test_empty_moe_backend_omits_the_flag(tmp_path, monkeypatch):

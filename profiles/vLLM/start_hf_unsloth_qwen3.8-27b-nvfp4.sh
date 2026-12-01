@@ -11,6 +11,15 @@
 # Generated: 2026-08-30T02:29:23Z
 set -euo pipefail
 
+# Node identity (DGX Model Manager config.json "node"); unset keeps single-node defaults.
+case "${VLLM_PUBLISH_BINDING:-8000}" in
+  8000|127.0.0.1:18000) ;;
+  *) [[ "${VLLM_PUBLISH_BINDING}" =~ ^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}:8000$ ]] \
+       || { echo "Invalid VLLM_PUBLISH_BINDING" >&2; exit 2; } ;;
+esac
+[[ "${DMM_SERVED_ALIAS:-vllm-active}" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$ ]] \
+  || { echo "Invalid DMM_SERVED_ALIAS" >&2; exit 2; }
+
 docker rm -f vllm_node 2>/dev/null || true
 
 # Override guard — these expand into docker argv.
@@ -29,7 +38,7 @@ if [[ -n "${VLLM_GPU_MEMORY_UTILIZATION:-}" \
 fi
 unset _dmm_var _dmm_val
 
-docker run -d --name vllm_node --gpus all -p 8000:8000 \
+docker run -d --name vllm_node --gpus all -p "${VLLM_PUBLISH_BINDING:-8000}:8000" \
   -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
   -e HF_HUB_OFFLINE=1 \
   -e CUDA_DEVICE_MAX_CONNECTIONS=8 \
@@ -41,7 +50,7 @@ docker run -d --name vllm_node --gpus all -p 8000:8000 \
   eugr/spark-vllm:latest \
   vllm serve \
   --model /root/.cache/huggingface/hub/models--unsloth--Qwen3.8-27B-NVFP4/snapshots/57926baca9a82b4d6906b43f2750d55315f5b10f \
-  --served-model-name unsloth/Qwen3.8-27B-NVFP4 unsloth--Qwen3.8-27B-NVFP4 vllm-active \
+  --served-model-name unsloth/Qwen3.8-27B-NVFP4 unsloth--Qwen3.8-27B-NVFP4 "${DMM_SERVED_ALIAS:-vllm-active}" \
   --host 0.0.0.0 --port 8000 \
   --trust-remote-code --dtype auto \
   --gpu-memory-utilization ${VLLM_GPU_MEMORY_UTILIZATION:-0.35} \
