@@ -28,6 +28,12 @@ Summarised from `git log v0.2.0..main` (2026-05-14 → 2026-10-13). Planning-onl
 
 ### Fixed
 
+- **NVFP4+MTP profile crashed under concurrent load** — on the eugr/spark-vllm image (vLLM
+  0.23.1rc1.dev841), MTP with FlashInfer attention dies with a CUDA illegal memory access
+  when several requests decode at once (the FlashInfer `plan()` pinned-buffer race,
+  vllm#40756). The profile now uses Triton attention for the target and, via the
+  speculative config, the drafter. A workaround to remove once the image contains
+  vllm#64165. The no-MTP mode (`SPEC_DEPTH=0`) is unchanged.
 - **Dashboard links to Kubernetes UIs pointed at the wrong machine** — NodePort
   cards (Open WebUI, Grafana, Headlamp, Kalshi) were linked and probed on this
   box's own address. On an agent node like GB10 those ports time out, so the
