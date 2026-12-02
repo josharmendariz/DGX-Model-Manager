@@ -25,6 +25,13 @@ case "${VLLM_PUBLISH_BINDING:-8000}" in
   *) [[ "${VLLM_PUBLISH_BINDING}" =~ ^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}:8000$ ]] \
        || { echo "Invalid VLLM_PUBLISH_BINDING" >&2; exit 2; } ;;
 esac
+# A node bound to its Tailscale address also publishes loopback, so local tools and ssh
+# tunnels find the engine on 127.0.0.1:8000 as they do on a single-node box. Loopback is
+# reachable only from the host itself. DMM_PUBLISH_LOOPBACK=0 turns it off.
+PUBLISH_LOOPBACK=()
+if [[ "${VLLM_PUBLISH_BINDING:-8000}" == 100.* && "${DMM_PUBLISH_LOOPBACK:-1}" == 1 ]]; then
+  PUBLISH_LOOPBACK=(-p 127.0.0.1:8000:8000)
+fi
 [[ "${DMM_SERVED_ALIAS:-vllm-active}" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$ ]] \
   || { echo "Invalid DMM_SERVED_ALIAS" >&2; exit 2; }
 
@@ -46,7 +53,7 @@ unset _dmm_var _dmm_val
 
 docker rm -f vllm_node 2>/dev/null || true
 
-docker run -d --name vllm_node --gpus all -p "${VLLM_PUBLISH_BINDING:-8000}:8000" \
+docker run -d --name vllm_node --gpus all -p "${VLLM_PUBLISH_BINDING:-8000}:8000" "${PUBLISH_LOOPBACK[@]}" \
   -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
   -e HF_HUB_OFFLINE=1 \
   -e CUDA_DEVICE_MAX_CONNECTIONS=8 \

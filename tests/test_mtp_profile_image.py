@@ -87,3 +87,19 @@ def test_dmm_preflight_accepts_the_entrypoint_contract():
     checks = appmod._preflight_static(PROFILE.read_text(), {})
     entry = [c for c in checks if c["check"] == "entrypoint"]
     assert entry and all(c["level"] == "ok" for c in entry), entry
+
+
+def test_node_launch_also_publishes_loopback(tmp_path):
+    args = launched_args(tmp_path, VLLM_PUBLISH_BINDING="100.88.4.126:8000")
+    pubs = [args[i + 1] for i, a in enumerate(args) if a == "-p"]
+    assert pubs == ["100.88.4.126:8000:8000", "127.0.0.1:8000:8000"]
+
+
+def test_single_node_launch_publishes_once(tmp_path):
+    args = launched_args(tmp_path)
+    assert [args[i + 1] for i, a in enumerate(args) if a == "-p"] == ["8000:8000"]
+
+
+def test_loopback_publish_can_be_turned_off(tmp_path):
+    args = launched_args(tmp_path, VLLM_PUBLISH_BINDING="100.88.4.126:8000", DMM_PUBLISH_LOOPBACK="0")
+    assert [args[i + 1] for i, a in enumerate(args) if a == "-p"] == ["100.88.4.126:8000:8000"]
