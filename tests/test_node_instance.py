@@ -260,3 +260,38 @@ def test_generated_script_is_node_aware(tmp_path):
     path = tmp_path / "gen.sh"
     path.write_text(script)
     assert subprocess.run(["bash", "-n", str(path)]).returncode == 0
+
+
+def _loopback(env):
+    r = subprocess.run(["bash", "-c", "set -u\n" + appmod._NODE_ENV_GUARD + 'printf "%s " "${PUBLISH_LOOPBACK[@]}"\n'],
+                       env={"PATH": "/usr/bin:/bin", **env}, capture_output=True, text=True, timeout=10)
+    assert r.returncode == 0, r.stderr
+    return r.stdout.split()
+
+
+def test_tailscale_bound_node_also_publishes_loopback():
+    assert _loopback({"VLLM_PUBLISH_BINDING": TS_BINDING}) == ["-p", "127.0.0.1:8000:8000"]
+
+
+@pytest.mark.parametrize("env", [
+    {},
+    {"VLLM_PUBLISH_BINDING": "8000"},                       # single node: already on every interface
+    {"VLLM_PUBLISH_BINDING": "127.0.0.1:18000"},            # overnight runner isolation binding
+    {"VLLM_PUBLISH_BINDING": TS_BINDING, "DMM_PUBLISH_LOOPBACK": "0"},
+])
+def test_no_extra_loopback_publish(env):
+    assert _loopback(env) == []
+
+
+def test_generated_script_passes_the_loopback_publish_to_docker(tmp_path):
+    model_dir = tmp_path / "flat-model"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(json.dumps({"model_type": "qwen3", "torch_dtype": "bfloat16"}))
+    (model_dir / "model.safetensors").write_bytes(b"weights")
+    _, script, _ = appmod._build_vllm_profile_script(model_dir, "Acme/Flat")
+    assert '-p "${VLLM_PUBLISH_BINDING:-8000}:8000" "${PUBLISH_LOOPBACK[@]}"' in script
+
+
+@pytest.mark.parametrize("path", NODE_AWARE_PROFILES, ids=lambda p: p.name)
+def test_node_aware_profile_passes_the_loopback_publish_to_docker(path):
+    assert '-p "${VLLM_PUBLISH_BINDING:-8000}:8000" "${PUBLISH_LOOPBACK[@]}"' in path.read_text()
